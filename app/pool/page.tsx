@@ -103,7 +103,6 @@ function PoolScreen() {
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.16, ease: "easeOut" }}
               >
-                {tab === "positions" ? <PositionsTable /> : <HistoryTable />}
                 {tab === "trades" ? (
                   <TradesTable />
                 ) : tab === "positions" ? (

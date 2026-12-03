@@ -8,6 +8,7 @@ import HistoryTable from "@/components/pool/HistoryTable";
 import PositionsTable from "@/components/pool/PositionsTable";
 import StatsBar from "@/components/pool/StatsBar";
 import TradePanel from "@/components/pool/TradePanel";
+import TradesTable from "@/components/pool/tradesTable";
 import { useCandles } from "@/hooks/useCandles";
 import {
   DEFAULT_TIMEFRAME,
@@ -24,12 +25,12 @@ const ChartPanel = dynamic(
   },
 );
 
-type Tab = "positions" | "history";
+type Tab = "trades" | "positions" | "history";
 
 function PoolScreen() {
   const { pool, poolLoading } = usePoolData();
   const [timeframe, setTimeframe] = useState<Timeframe>(DEFAULT_TIMEFRAME);
-  const [tab, setTab] = useState<Tab>("positions");
+  const [tab, setTab] = useState<Tab>("trades");
   const { candles, stats, loading, error } = useCandles(pool, timeframe);
 
   return (
@@ -63,6 +64,7 @@ function PoolScreen() {
               <header className="flex items-center gap-1 border-b border-pool-border px-3 py-2">
                 {(
                   [
+                    { id: "trades", label: "Trades" },
                     { id: "positions", label: "Positions" },
                     { id: "history", label: "History" },
                   ] as const
@@ -73,11 +75,10 @@ function PoolScreen() {
                       key={item.id}
                       type="button"
                       onClick={() => setTab(item.id)}
-                      className={`relative rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-                        active
-                          ? "text-pool-text"
-                          : "text-pool-muted hover:text-pool-text"
-                      }`}
+                      className={`relative rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${active
+                        ? "text-pool-text"
+                        : "text-pool-muted hover:text-pool-text"
+                        }`}
                     >
                       {active ? (
                         <motion.span
@@ -103,6 +104,13 @@ function PoolScreen() {
                 transition={{ duration: 0.16, ease: "easeOut" }}
               >
                 {tab === "positions" ? <PositionsTable /> : <HistoryTable />}
+                {tab === "trades" ? (
+                  <TradesTable />
+                ) : tab === "positions" ? (
+                  <PositionsTable />
+                ) : (
+                  <HistoryTable />
+                )}
               </motion.div>
             </div>
           </section>

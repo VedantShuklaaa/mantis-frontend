@@ -31,8 +31,10 @@ export default function TradesTable() {
 	const me = publicKey?.toBase58() ?? null;
 
 	// Tick once a second so the "Ns ago" column stays live.
-	const [now, setNow] = useState(() => Date.now());
+	// null until mounted, so prerender never reads the clock.
+	const [now, setNow] = useState<number | null>(null);
 	useEffect(() => {
+		setNow(Date.now());
 		const timer = window.setInterval(() => setNow(Date.now()), 1_000);
 		return () => window.clearInterval(timer);
 	}, []);
@@ -101,15 +103,15 @@ export default function TradesTable() {
 								animate={{ opacity: 1 }}
 								transition={{ duration: 0.25, ease: "easeOut" }}
 								className={`border-b border-pool-border/60 last:border-0 ${mine
-										? "bg-pool-accent/10 shadow-[inset_3px_0_0_0_var(--color-pool-accent)] hover:bg-pool-accent/15"
-										: "hover:bg-black/[0.03]"
+									? "bg-pool-accent/10 shadow-[inset_3px_0_0_0_var(--color-pool-accent)] hover:bg-pool-accent/15"
+									: "hover:bg-black/[0.03]"
 									}`}
 							>
 								<td
 									className="whitespace-nowrap px-4 py-2.5 font-mono text-pool-muted"
 									title={new Date(trade.time * 1_000).toLocaleString()}
 								>
-									{timeAgo(now, trade.time)}
+									{now === null ? "–" : timeAgo(now, trade.time)}
 								</td>
 								<td className={`px-4 py-2.5 font-medium ${tone}`}>
 									<span className="inline-flex items-center gap-1">

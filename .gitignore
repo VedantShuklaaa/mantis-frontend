@@ -40,3 +40,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# devnet bot keypairs — never commit
+scripts/pool-bot/keys/

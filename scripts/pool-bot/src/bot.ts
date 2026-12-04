@@ -2,16 +2,17 @@
  * Mantis pool activity bot (devnet demo).
  *
  * Every tick: read the pool, take the next target price from the generator,
- * work out the swap that lands on it, split that swap across two wallets and
- * send both transactions at the same moment.
+ * work out the swap that lands on it, split that swap across all loaded
+ * wallets and send every transaction at the same moment.
  *
  * Run:  bun scripts/pool-bot/src/bot.ts
  * Env:  RPC_URL (devnet, a dedicated endpoint is strongly advised)
- *       KEYPAIR_A / KEYPAIR_B  paths to Solana keypair JSON files
+ *       KEYS_DIR               folder of Solana keypair JSON files, one wallet per file
  *       SEED (optional)        makes the price path reproducible
  *       DRY_RUN=1 (optional)   log the intended swaps, send nothing
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { BN } from "@coral-xyz/anchor";
 import {
 	TOKEN_PROGRAM_ID,
@@ -56,7 +57,7 @@ const TICK_MAX_MS = 15_000;
 const MAX_STEP_PCT = 0.03; // max price move per tick
 const FLOOR_MULT = 0.95; // price band relative to the price at startup
 const CEIL_MULT = 1.15; // wider band = more wallet funding needed (see the startup log)
-const SLIPPAGE_BPS = 500; // two wallets hit the pool back to back, so be generous
+const SLIPPAGE_BPS = 500; // all wallets hit the pool back to back, so be generous
 const CLAMP = { solReserve: 0.05, maxFraction: 0.8 }; // SOL kept for fees, share of balance per trade
 const DRY_RUN = process.env.DRY_RUN === "1"; // log intended swaps, send nothing
 // --------------------------------------------------------------------------
@@ -97,6 +98,20 @@ function makeBot(name: string, path: string): Bot {
 		wsol: ataFor(WSOL_MINT, owner),
 		man: ataFor(MAN_MINT, owner),
 	};
+}
+
+function loadBots(dir: string): Bot[] {
+	const files = readdirSync(dir)
+		.filter((f) => f.endsWith(".json"))
+		.sort(); // stable order, so walletIndex means the same wallet every run
+	if (files.length === 0) throw new Error(`No keypair .json files found in ${dir}`);
+
+	const bots = files.map((f) => makeBot(basename(f, ".json"), join(dir, f)));
+
+	const keys = new Set(bots.map((b) => b.kp.publicKey.toBase58()));
+	if (keys.size !== bots.length) throw new Error(`Duplicate keypairs in ${dir}`);
+
+	return bots;
 }
 
 let wakeSleep: (() => void) | null = null;
@@ -241,10 +256,7 @@ async function swapFor(
 }
 
 async function main() {
-	const bots = [
-		makeBot("A", process.env.KEYPAIR_A ?? "scripts/pool-bot/keys/a.json"),
-		makeBot("B", process.env.KEYPAIR_B ?? "scripts/pool-bot/keys/b.json"),
-	];
+	const bots = loadBots(process.env.KEYS_DIR ?? "scripts/pool-bot/keys");
 	await setup(bots);
 
 	const start = await readPool();
@@ -347,7 +359,7 @@ async function tick(n: number, bots: Bot[], gen: ReturnType<typeof createPathGen
 		);
 	});
 
-	const results = await Promise.all(jobs); // both swaps go out together
+	const results = await Promise.all(jobs); // all swaps go out together
 	log(
 		`#${n} ${plan.dir} ${plan.totalHuman.toPrecision(4)} ${current.toPrecision(5)} -> ${target.toPrecision(5)} | ${results.join(" | ")}`,
 	);

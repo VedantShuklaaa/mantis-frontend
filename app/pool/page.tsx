@@ -31,7 +31,10 @@ function PoolScreen() {
   const { pool, poolLoading } = usePoolData();
   const [timeframe, setTimeframe] = useState<Timeframe>(DEFAULT_TIMEFRAME);
   const [tab, setTab] = useState<Tab>("trades");
-  const { candles, stats, loading, error } = useCandles(pool, timeframe);
+  const { candles, stats, loading, error, progress } = useCandles(
+    pool,
+    timeframe,
+  );
 
   return (
     <main className="pool-shell min-h-svh bg-pool-bg text-pool-text">
@@ -50,6 +53,7 @@ function PoolScreen() {
               onTimeframe={setTimeframe}
               loading={loading}
               error={error}
+              progress={progress}
             />
           </section>
 

@@ -23,6 +23,7 @@ import {
   type Timeframe,
 } from "@/lib/amm/constants";
 import { priceSolPerMan } from "@/lib/amm/math";
+import { BASE_PATH } from "@/lib/paths";
 import { readableError } from "@/lib/amm/tx";
 
 export type Candle = {
@@ -31,6 +32,7 @@ export type Candle = {
   high: number;
   low: number;
   close: number;
+  volume: number;
 };
 
 export type PoolStats = {
@@ -42,18 +44,32 @@ export type PoolStats = {
   hasData: boolean;
 };
 
+export type HistoryProgress = {
+  /** Samples processed so far (live + backfilled). */
+  loaded: number;
+  /** No older history inside the chart's longest window remains. */
+  complete: boolean;
+};
+
 type TokenBalances = NonNullable<
   ParsedTransactionWithMeta["meta"]
 >["postTokenBalances"];
 
+type LivePayload = { signature?: unknown; err?: unknown };
+type AccountPayload = { vault?: unknown; amount?: unknown };
+
 const MAX_CANDLES = 300;
-const FULL_LIMIT = 1000; // first visit: one page of signatures
-const SYNC_LIMIT = 100; // later visits: only what's newer than the cursor
-const BATCH = 50;
-const FETCH_CONCURRENCY = 4;
-const MAX_OLDER_PAGES = 2;
+const PAGE_LIMIT = 1000; // getSignaturesForAddress max page
+const BATCH = 50; // getParsedTransactions batch (also the proxy's max)
+const FETCH_CONCURRENCY = 3;
+const MAX_HISTORY_PAGES = 100; // safety cap per backfill run (100k signatures)
 const MAX_WINDOW_SECONDS = TIMEFRAME_SECONDS["1h"] * MAX_CANDLES;
 const CACHE_WRITE_INTERVAL_MS = 500;
+const PUBLISH_INTERVAL_MS = 400; // throttle chart repaints during backfill
+const CATCH_UP_MS = 20_000; // fallback poll if the event stream drops
+const BALANCE_POLL_MS = 30_000;
+const RETRY_ATTEMPTS = 5;
+const TICK_MS = 15_000;
 
 /*
  * `useLayoutEffect` does not run during SSR, but React warns if it is called
@@ -61,6 +77,25 @@ const CACHE_WRITE_INTERVAL_MS = 500;
  */
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Exponential backoff, mainly for the proxy's 429 rate limit. */
+async function withRetry<T>(task: () => Promise<T>): Promise<T> {
+  let last: unknown;
+
+  for (let attempt = 0; attempt < RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      return await task();
+    } catch (error) {
+      last = error;
+      if (attempt === RETRY_ATTEMPTS - 1) break;
+      await sleep(400 * 2 ** attempt + Math.random() * 250);
+    }
+  }
+
+  throw last;
+}
 
 function vaultAmount(
   balances: TokenBalances,
@@ -83,34 +118,44 @@ function vaultAmount(
   }
 }
 
+/*
+ * A candle point comes from the pool's vault balances after the transaction,
+ * so it reflects on-chain state no matter who traded. Volume only counts the
+ * SOL side of an actual swap; liquidity adds/removes change the balances but
+ * are not trade volume.
+ */
 function sampleFromTransaction(
   tx: ParsedTransactionWithMeta | null,
   signature: string | undefined,
   fallbackTime: number | null | undefined,
   authority: PublicKey,
 ): Sample | null {
-  const blockTime = tx?.blockTime ?? fallbackTime ?? null;
-  if (!signature || blockTime === null || !tx?.meta) return null;
+  if (!tx?.meta || tx.meta.err) return null;
 
+  const blockTime = tx.blockTime ?? fallbackTime ?? null;
+  if (!signature || blockTime === null) return null;
+
+  const preSol = vaultAmount(tx.meta.preTokenBalances, WSOL_MINT, authority);
   const postSol = vaultAmount(tx.meta.postTokenBalances, WSOL_MINT, authority);
+  const preMan = vaultAmount(tx.meta.preTokenBalances, MAN_MINT, authority);
   const postMan = vaultAmount(tx.meta.postTokenBalances, MAN_MINT, authority);
 
   if (postSol === null || postMan === null) return null;
   if (postSol <= 0n || postMan <= 0n) return null;
 
-  const preSol =
-    vaultAmount(tx.meta.preTokenBalances, WSOL_MINT, authority) ?? postSol;
-
   const price = Number(postSol) / 1e9 / (Number(postMan) / 1e6);
   if (!Number.isFinite(price) || price <= 0) return null;
 
-  const solVolume = Math.abs(Number(postSol - preSol)) / 1e9;
+  const dSol = postSol - (preSol ?? postSol);
+  const dMan = postMan - (preMan ?? postMan);
+  const swapped = (dSol > 0n && dMan < 0n) || (dSol < 0n && dMan > 0n);
 
   return {
     signature,
     t: blockTime,
+    slot: tx.slot,
     price,
-    solVolume: Number.isFinite(solVolume) ? solVolume : 0,
+    solVolume: swapped ? Math.abs(Number(dSol)) / 1e9 : 0,
   };
 }
 
@@ -135,14 +180,13 @@ async function samplesFromSignatures(
   connection: Connection,
   signatures: ConfirmedSignatureInfo[],
   authority: PublicKey,
-  onBatch?: (samples: Sample[]) => void,
-): Promise<Sample[]> {
+  onBatch: (samples: Sample[]) => void,
+): Promise<void> {
   const chunks: ConfirmedSignatureInfo[][] = [];
   for (let index = 0; index < signatures.length; index += BATCH) {
     chunks.push(signatures.slice(index, index + BATCH));
   }
 
-  const found: Sample[] = [];
   let next = 0;
 
   const worker = async () => {
@@ -151,11 +195,14 @@ async function samplesFromSignatures(
 
       let parsed: (ParsedTransactionWithMeta | null)[];
       try {
-        parsed = await connection.getParsedTransactions(
-          chunk.map((item) => item.signature),
-          { maxSupportedTransactionVersion: 0, commitment: "confirmed" },
+        parsed = await withRetry(() =>
+          connection.getParsedTransactions(
+            chunk.map((item) => item.signature),
+            { maxSupportedTransactionVersion: 0, commitment: "confirmed" },
+          ),
         );
       } catch {
+        // One failed batch should not abort the whole backfill.
         continue;
       }
 
@@ -171,16 +218,31 @@ async function samplesFromSignatures(
         if (sample) batch.push(sample);
       });
 
-      found.push(...batch);
-      onBatch?.(batch);
+      if (batch.length > 0) onBatch(batch);
     }
   };
 
   await Promise.all(
     Array.from({ length: Math.min(FETCH_CONCURRENCY, chunks.length) }, worker),
   );
+}
 
-  return found;
+/** Fetches a parsed tx, tolerating the brief gap before it is queryable. */
+async function fetchParsedTransaction(
+  connection: Connection,
+  signature: string,
+): Promise<ParsedTransactionWithMeta | null> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const tx = await withRetry(() =>
+      connection.getParsedTransaction(signature, {
+        maxSupportedTransactionVersion: 0,
+        commitment: "confirmed",
+      }),
+    );
+    if (tx) return tx;
+    await sleep(600 * (attempt + 1));
+  }
+  return null;
 }
 
 function buildCandles(
@@ -206,11 +268,13 @@ function buildCandles(
         high: sample.price,
         low: sample.price,
         close: sample.price,
+        volume: sample.solVolume,
       });
     } else {
       candle.high = Math.max(candle.high, sample.price);
       candle.low = Math.min(candle.low, sample.price);
       candle.close = sample.price;
+      candle.volume += sample.solVolume;
     }
   }
 
@@ -226,6 +290,7 @@ function buildCandles(
         high: lastPrice,
         low: lastPrice,
         close: lastPrice,
+        volume: 0,
       });
     } else {
       current.high = Math.max(current.high, lastPrice);
@@ -253,6 +318,7 @@ function buildCandles(
           high: previous.close,
           low: previous.close,
           close: previous.close,
+          volume: 0,
         });
       }
     }
@@ -263,13 +329,6 @@ function buildCandles(
   return filled.slice(-MAX_CANDLES);
 }
 
-function priceForReserves(
-  reserveSol: bigint,
-  reserveMan: bigint,
-): number {
-  return priceSolPerMan(reserveSol, reserveMan);
-}
-
 export function useCandles(pool: PoolState | null, timeframe: Timeframe) {
   const { connection } = useConnection();
   const [samples, setSamples] = useState<Sample[]>([]);
@@ -277,11 +336,14 @@ export function useCandles(pool: PoolState | null, timeframe: Timeframe) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(0);
-  const fetchedFor = useRef<string | null>(null);
-
-  // The first fetch is sized for whichever timeframe was showing at mount;
-  // later timeframe switches rebuild the candles from the same sample cache.
-  const [requestedTimeframe] = useState(timeframe);
+  const [progress, setProgress] = useState<HistoryProgress>({
+    loaded: 0,
+    complete: false,
+  });
+  const liveReserves = useRef<{ sol: bigint | null; man: bigint | null }>({
+    sol: null,
+    man: null,
+  });
 
   const solVault = pool
     ? pool.mintA.equals(WSOL_MINT)
@@ -316,226 +378,369 @@ export function useCandles(pool: PoolState | null, timeframe: Timeframe) {
     if (!cacheKey) return;
 
     const cached = readSampleCache(cacheKey);
-    setSamples(cached?.samples ?? []);
-    if (cached?.samples.length) {
+    if (!cached) return;
+
+    setSamples(cached.samples);
+    setProgress({ loaded: cached.samples.length, complete: cached.complete });
+    if (cached.samples.length) {
       setLoading(false);
       setError(null);
     }
   }, [cacheKey]);
 
   useEffect(() => {
-    if (!cacheKey || !historyKey || !solVaultKey || !manVaultKey || !authorityKey) {
+    if (
+      !cacheKey ||
+      !historyKey ||
+      !solVaultKey ||
+      !manVaultKey ||
+      !authorityKey
+    ) {
       return;
     }
-    if (fetchedFor.current === historyKey) return;
 
     let cancelled = false;
     const solVaultPk = new PublicKey(solVaultKey);
+    const manVaultPk = new PublicKey(manVaultKey);
     const authorityPk = new PublicKey(authorityKey);
 
-    const nowSec = Math.floor(Date.now() / 1000);
-    const initialCutoff = nowSec - TIMEFRAME_SECONDS[requestedTimeframe] * MAX_CANDLES;
-    const maxCutoff = nowSec - MAX_WINDOW_SECONDS;
-
-    let merged: Sample[] = [];
-    let cursor: string | null = null;
-    let complete = false;
+    const cached = readSampleCache(cacheKey);
+    let merged: Sample[] = cached?.samples ?? [];
+    let cursor = cached?.cursor ?? null;
+    let oldest = cached?.oldest ?? null;
+    let complete = cached?.complete ?? false;
+    const known = new Set(merged.map((sample) => sample.signature));
+    const inFlight = new Set<string>();
+    let catchUpBusy = false;
     let lastWrite = 0;
+    let publishTimer: number | null = null;
+    let lastPublish = 0;
+
+    const maxCutoff = Math.floor(Date.now() / 1000) - MAX_WINDOW_SECONDS;
 
     const persist = (force = false) => {
       const stamp = Date.now();
       if (!force && stamp - lastWrite < CACHE_WRITE_INTERVAL_MS) return;
       lastWrite = stamp;
-      writeSampleCache(cacheKey, { cursor, samples: merged, complete });
+      writeSampleCache(cacheKey, { cursor, oldest, samples: merged, complete });
+    };
+
+    const flush = () => {
+      if (publishTimer !== null) window.clearTimeout(publishTimer);
+      publishTimer = null;
+      lastPublish = Date.now();
+      if (cancelled) return;
+      setSamples(merged);
+      setProgress({ loaded: merged.length, complete });
+    };
+
+    // Deep backfills arrive in bursts; repaint at most every 400 ms so the
+    // chart stays responsive while history fills in.
+    const publish = () => {
+      if (cancelled) return;
+      const wait = PUBLISH_INTERVAL_MS - (Date.now() - lastPublish);
+      if (wait <= 0) flush();
+      else if (publishTimer === null) {
+        publishTimer = window.setTimeout(flush, wait);
+      }
     };
 
     const commit = (incoming: Sample[]) => {
+      if (incoming.length === 0) return;
+      for (const sample of incoming) known.add(sample.signature);
       merged = mergeSamples(merged, incoming, maxCutoff);
-      if (cancelled) return;
-      setSamples(merged);
+      publish();
+      if (!cancelled) setLoading(false);
       persist();
     };
 
-    const markLoaded = () => {
-      if (!cancelled) setLoading(false);
+    const markComplete = () => {
+      complete = true;
+      flush();
+      persist(true);
+    };
+
+    const fetchSignatures = (config: {
+      limit: number;
+      before?: string;
+      until?: string;
+    }) =>
+      withRetry(() =>
+        connection.getSignaturesForAddress(solVaultPk, config, "confirmed"),
+      );
+
+    const parsePage = async (page: ConfirmedSignatureInfo[]) => {
+      const relevant = usableSignatures(page, maxCutoff);
+      if (relevant.length > 0) {
+        await samplesFromSignatures(connection, relevant, authorityPk, commit);
+      }
     };
 
     /*
-     * Walks back through older signatures until the largest timeframe's window
-     * is covered. Runs after the current timeframe's history has painted, so
-     * switching to a longer timeframe later stays instant.
+     * Walks backwards from `before` to the pool's first transaction. Only
+     * signatures inside the longest chart window are parsed (older points
+     * cannot appear in any candle), but paging continues so `complete` means
+     * the whole history was scanned. The page cap keeps a single visit within
+     * RPC limits; a capped run resumes from `oldest` next time.
      */
-    const extendOlder = async (
-      firstPage: ConfirmedSignatureInfo[],
-      beforeSignature: string | null,
-      canPage: boolean,
-    ) => {
-      if (complete) return;
+    const walkOlder = async (before: string | null) => {
+      let anchor = before;
 
-      let page = firstPage;
-      let before = beforeSignature;
-      let canGoOlder = canPage;
-      let pages = 0;
+      for (let page = 0; page < MAX_HISTORY_PAGES; page += 1) {
+        if (cancelled || complete || !anchor) return;
 
-      while (!cancelled) {
-        if (merged.length > 0 && merged[0].t <= maxCutoff) {
-          complete = true;
-          persist(true);
+        let signatures: ConfirmedSignatureInfo[];
+        try {
+          signatures = await fetchSignatures({ limit: PAGE_LIMIT, before: anchor });
+        } catch {
+          return; // retried on the next visit from the cached `oldest`
+        }
+        if (cancelled || signatures.length === 0) {
+          if (!cancelled) markComplete();
           return;
         }
 
-        if (page.length === 0) {
-          if (!canGoOlder) {
-            complete = true;
-            persist(true);
-            return;
-          }
-          if (!before || pages >= MAX_OLDER_PAGES) {
-            if (!before) {
-              complete = true;
-              persist(true);
-            }
-            return;
-          }
-
-          pages += 1;
-          const older = await connection.getSignaturesForAddress(
-            solVaultPk,
-            { limit: FULL_LIMIT, before },
-            "confirmed",
-          );
-          if (cancelled) return;
-          if (older.length === 0) {
-            complete = true;
-            persist(true);
-            return;
-          }
-
-          page = older;
-          before = older[older.length - 1]?.signature ?? null;
-          canGoOlder = older.length >= FULL_LIMIT;
-        }
-
-        const relevant = usableSignatures(page, maxCutoff);
-        page = [];
-
-        if (relevant.length > 0) {
-          await samplesFromSignatures(connection, relevant, authorityPk, commit);
-          if (cancelled) return;
-        }
-
-        if (!canGoOlder) complete = true;
+        anchor = signatures[signatures.length - 1].signature;
+        oldest = anchor;
+        await parsePage(signatures);
+        if (cancelled) return;
         persist(true);
+
+        if (signatures.length < PAGE_LIMIT) {
+          markComplete();
+          return;
+        }
       }
     };
 
     /*
-     * First visit (or a cursor gap): take one page of signatures and parse only
-     * what the current timeframe needs, painting each batch as it lands. Older
-     * history is left to `extendOlder` so the first candles appear sooner.
+     * Pulls everything newer than the cached cursor. Normally one small page;
+     * if the event stream dropped for a while, it pages back to the cursor.
      */
-    const fullBackfill = async () => {
-      const signatures = await connection.getSignaturesForAddress(
-        solVaultPk,
-        { limit: FULL_LIMIT },
-        "confirmed",
-      );
-      if (cancelled) return;
+    const catchUp = async () => {
+      if (cancelled || catchUpBusy || !cursor) return;
+      catchUpBusy = true;
 
-      cursor = signatures[0]?.signature ?? null;
+      try {
+        let before: string | undefined;
+        let newest: string | null = null;
 
-      if (signatures.length === 0) {
-        complete = true;
-        markLoaded();
+        for (let page = 0; page < MAX_HISTORY_PAGES; page += 1) {
+          const signatures = await fetchSignatures({
+            limit: PAGE_LIMIT,
+            until: cursor,
+            ...(before ? { before } : {}),
+          });
+          if (cancelled) return;
+          if (signatures.length === 0) break;
+
+          newest ??= signatures[0].signature;
+          await parsePage(signatures);
+          if (cancelled) return;
+
+          if (signatures.length < PAGE_LIMIT) break;
+          before = signatures[signatures.length - 1].signature;
+        }
+
+        if (newest) cursor = newest;
         persist(true);
-        return;
+        if (!cancelled) setError(null);
+      } catch (cause) {
+        if (!cancelled) setError(readableError(cause));
+      } finally {
+        catchUpBusy = false;
       }
-
-      const initial = usableSignatures(signatures, initialCutoff);
-
-      if (initial.length > 0) {
-        await samplesFromSignatures(connection, initial, authorityPk, (batch) => {
-          commit(batch);
-          markLoaded();
-        });
-        if (cancelled) return;
-      }
-
-      markLoaded();
-      persist(true);
-      setError(null);
-      fetchedFor.current = historyKey;
-
-      const rest = usableSignatures(signatures, maxCutoff).filter(
-        (item) => (item.blockTime ?? 0) < initialCutoff,
-      );
-      const oldest = signatures[signatures.length - 1]?.signature ?? null;
-
-      await extendOlder(rest, oldest, signatures.length >= FULL_LIMIT);
     };
 
-    const sync = async () => {
-      const cached = readSampleCache(cacheKey);
-      merged = cached?.samples ?? [];
-      cursor = cached?.cursor ?? null;
-      complete = cached?.complete ?? false;
-
-      if (!cancelled && merged.length > 0) setSamples(merged);
-
-      if (!cursor) {
-        await fullBackfill();
-        return;
-      }
-
-      const recent = await connection.getSignaturesForAddress(
-        solVaultPk,
-        { limit: SYNC_LIMIT, until: cursor },
-        "confirmed",
-      );
-      if (cancelled) return;
-
-      // A full page means there may be a hole between the cache and now; drop
-      // the stale samples rather than leaving a gap in the chart.
-      if (recent.length >= SYNC_LIMIT) {
-        merged = [];
-        cursor = null;
-        complete = false;
-        await fullBackfill();
-        return;
-      }
-
-      cursor = recent[0]?.signature ?? cursor;
-
-      const fresh = usableSignatures(recent, maxCutoff);
-      if (fresh.length > 0) {
-        await samplesFromSignatures(connection, fresh, authorityPk, (batch) => {
-          commit(batch);
-          markLoaded();
-        });
+    const startHistory = async () => {
+      if (cursor) {
+        await catchUp();
         if (cancelled) return;
+
+        if (!oldest) {
+          // Cache from an older version without the backwards anchor.
+          const first = await fetchSignatures({ limit: PAGE_LIMIT });
+          if (cancelled || first.length === 0) {
+            if (!cancelled) markComplete();
+            return;
+          }
+          oldest = first[first.length - 1].signature;
+          await parsePage(first);
+          if (cancelled) return;
+          persist(true);
+          if (first.length < PAGE_LIMIT) {
+            markComplete();
+            return;
+          }
+        }
+      } else {
+        const first = await fetchSignatures({ limit: PAGE_LIMIT });
+        if (cancelled) return;
+
+        if (first.length === 0) {
+          markComplete();
+          return;
+        }
+
+        cursor = first[0].signature;
+        oldest = first[first.length - 1].signature;
+        await parsePage(first);
+        if (cancelled) return;
+        persist(true);
+
+        if (first.length < PAGE_LIMIT) {
+          markComplete();
+          return;
+        }
       }
 
-      markLoaded();
-      persist(true);
-      setError(null);
-      fetchedFor.current = historyKey;
-
-      await extendOlder([], merged[0]?.signature ?? null, true);
+      // Older pages are not needed for the first paint; fill them in behind.
+      if (!cancelled && !complete && oldest) void walkOlder(oldest);
     };
+
+    const refreshBalances = async () => {
+      try {
+        const [solAccount, manAccount] = await Promise.all([
+          withRetry(() =>
+            connection.getTokenAccountBalance(solVaultPk, "confirmed"),
+          ),
+          withRetry(() =>
+            connection.getTokenAccountBalance(manVaultPk, "confirmed"),
+          ),
+        ]);
+        if (cancelled) return;
+
+        const sol = BigInt(solAccount.value.amount);
+        const man = BigInt(manAccount.value.amount);
+        liveReserves.current = { sol, man };
+
+        const price = priceSolPerMan(sol, man);
+        if (price > 0) setLivePrice(price);
+      } catch {
+        // Keep the last known price while the RPC is unavailable.
+      }
+    };
+
+    /* Live updates over the same-origin event stream. */
+    const source =
+      typeof window !== "undefined" && typeof EventSource !== "undefined"
+        ? new EventSource(
+            `${BASE_PATH}/api/pool/stream?sol=${encodeURIComponent(solVaultKey)}&man=${encodeURIComponent(manVaultKey)}`,
+          )
+        : null;
+
+    // Both vault accounts change in a swap and arrive as separate events;
+    // debounce so the price is computed once both amounts are fresh.
+    let accountTimer: number | null = null;
+    const onAccount = (event: MessageEvent<string>) => {
+      let payload: AccountPayload;
+      try {
+        payload = JSON.parse(event.data) as AccountPayload;
+      } catch {
+        return;
+      }
+      if (typeof payload.amount !== "string") return;
+
+      let amount: bigint;
+      try {
+        amount = BigInt(payload.amount);
+      } catch {
+        return;
+      }
+
+      if (payload.vault === "sol") liveReserves.current.sol = amount;
+      else if (payload.vault === "man") liveReserves.current.man = amount;
+      else return;
+
+      if (accountTimer !== null) window.clearTimeout(accountTimer);
+      accountTimer = window.setTimeout(() => {
+        accountTimer = null;
+        const { sol, man } = liveReserves.current;
+        if (sol === null || man === null) return;
+
+        const price = priceSolPerMan(sol, man);
+        if (price > 0) setLivePrice(price);
+      }, 200);
+    };
+
+    const onLogs = (event: MessageEvent<string>) => {
+      let payload: LivePayload;
+      try {
+        payload = JSON.parse(event.data) as LivePayload;
+      } catch {
+        return;
+      }
+      if (typeof payload.signature !== "string" || payload.err) return;
+
+      const signature = payload.signature;
+      if (known.has(signature) || inFlight.has(signature)) return;
+      inFlight.add(signature);
+
+      void (async () => {
+        try {
+          const tx = await fetchParsedTransaction(connection, signature);
+          if (cancelled || !tx) return;
+
+          const sample = sampleFromTransaction(
+            tx,
+            signature,
+            tx.blockTime,
+            authorityPk,
+          );
+          if (!sample) return;
+
+          commit([sample]);
+          if (!cancelled) setLivePrice(sample.price);
+        } catch {
+          // The periodic catch-up retries the same signature via `until`.
+        } finally {
+          inFlight.delete(signature);
+        }
+      })();
+    };
+
+    if (source) {
+      source.addEventListener("account", onAccount as EventListener);
+      source.addEventListener("logs", onLogs as EventListener);
+      // Fires on the first connect and on every automatic reconnect, so any
+      // signatures missed while the socket was down are fetched here.
+      source.onopen = () => void catchUp();
+    }
 
     void (async () => {
       try {
-        await sync();
+        await startHistory();
+        if (!cancelled) setError(null);
       } catch (cause) {
-        if (!cancelled) {
-          setError(readableError(cause));
-          setLoading(false);
-        }
+        if (!cancelled) setError(readableError(cause));
+      } finally {
+        if (!cancelled) setLoading(false);
       }
     })();
 
+    void refreshBalances();
+    const catchUpTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void catchUp();
+    }, CATCH_UP_MS);
+    const balanceTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshBalances();
+    }, BALANCE_POLL_MS);
+
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      void catchUp();
+      void refreshBalances();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+
     return () => {
       cancelled = true;
+      source?.close();
+      if (accountTimer !== null) window.clearTimeout(accountTimer);
+      if (publishTimer !== null) window.clearTimeout(publishTimer);
+      window.clearInterval(catchUpTimer);
+      window.clearInterval(balanceTimer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [
     authorityKey,
@@ -543,54 +748,32 @@ export function useCandles(pool: PoolState | null, timeframe: Timeframe) {
     connection,
     historyKey,
     manVaultKey,
-    requestedTimeframe,
     solVaultKey,
   ]);
 
+  /*
+   * Rebuild the in-progress candle as time passes: `buildCandles` opens the
+   * next bucket as soon as `now` crosses an interval boundary.
+   */
   useEffect(() => {
-    if (!solVaultKey || !manVaultKey) return;
+    let timer: number;
 
-    const solKey = new PublicKey(solVaultKey);
-    const manKey = new PublicKey(manVaultKey);
-    let cancelled = false;
-
-    const read = async () => {
-      try {
-        const [solAccount, manAccount] = await Promise.all([
-          connection.getTokenAccountBalance(solKey).catch(() => null),
-          connection.getTokenAccountBalance(manKey).catch(() => null),
-        ]);
-
-        if (cancelled || !solAccount || !manAccount) return;
-
-        const price = priceForReserves(
-          BigInt(solAccount.value.amount),
-          BigInt(manAccount.value.amount),
-        );
-
-        setLivePrice(price > 0 ? price : null);
-      } catch {
-        // Keep the last known price while the RPC is unavailable.
-      }
+    const tick = () => {
+      const stamp = Date.now();
+      setNow(stamp);
+      const stepMs = TIMEFRAME_SECONDS[timeframe] * 1000;
+      const untilBoundary = stepMs - (stamp % stepMs) + 250;
+      timer = window.setTimeout(tick, Math.min(untilBoundary, TICK_MS));
     };
 
-    void read();
-    const timer = window.setInterval(() => void read(), 5_000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [connection, manVaultKey, solVaultKey]);
+    tick();
+    return () => window.clearTimeout(timer);
+  }, [timeframe]);
 
   const candles = useMemo(
     () => buildCandles(samples, timeframe, livePrice, now),
     [livePrice, now, samples, timeframe],
   );
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   const stats = useMemo<PoolStats>(() => {
     const cutoff = now / 1000 - 86_400;
@@ -621,5 +804,5 @@ export function useCandles(pool: PoolState | null, timeframe: Timeframe) {
     };
   }, [livePrice, now, samples]);
 
-  return { candles, stats, loading, error };
+  return { candles, stats, loading, error, progress };
 }

@@ -13,7 +13,7 @@ import {
   type ISeriesApi,
   type UTCTimestamp,
 } from "lightweight-charts";
-import type { Candle } from "@/hooks/useCandles";
+import type { Candle, HistoryProgress } from "@/hooks/useCandles";
 import { TIMEFRAMES, type Timeframe } from "@/lib/amm/constants";
 import { formatPrice } from "@/lib/amm/format";
 
@@ -23,6 +23,7 @@ type Props = {
   onTimeframe: (timeframe: Timeframe) => void;
   loading: boolean;
   error: string | null;
+  progress?: HistoryProgress;
 };
 
 /*
@@ -44,7 +45,14 @@ function invertCandle(candle: Candle): Candle {
   const { open, high, low, close } = candle;
 
   if (open <= 0 || high <= 0 || low <= 0 || close <= 0) {
-    return { time: candle.time, open: 0, high: 0, low: 0, close: 0 };
+    return {
+      time: candle.time,
+      open: 0,
+      high: 0,
+      low: 0,
+      close: 0,
+      volume: candle.volume,
+    };
   }
 
   // Inverting flips the extremes: the inverted high comes from the low.
@@ -54,6 +62,7 @@ function invertCandle(candle: Candle): Candle {
     high: 1 / low,
     low: 1 / high,
     close: 1 / close,
+    volume: candle.volume,
   };
 }
 
@@ -63,6 +72,7 @@ export default function Chart({
   onTimeframe,
   loading,
   error,
+  progress,
 }: Props) {
   const [quote, setQuote] = useState<Quote>("sol");
   const quoteDigits = quote === "sol" ? 6 : 4;
@@ -326,7 +336,9 @@ export default function Chart({
           <div className="pointer-events-none absolute inset-0 grid place-items-center">
             <div className="rounded-lg border border-pool-border bg-pool-panel/90 px-3 py-2 text-xs text-pool-muted">
               {loading
-                ? "Loading price history…"
+                ? progress && progress.loaded > 0
+                  ? `Loading full history… ${progress.loaded} trades`
+                  : "Loading price history…"
                 : error ?? "No trades yet"}
             </div>
           </div>
